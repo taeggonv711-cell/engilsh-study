@@ -1100,6 +1100,7 @@
         timerRunning: false,
         soundEnabled: true,
         ttsRate: 0.95,
+        ttsMode: "auto",
         freeUnlock: false,
         vocabFilter: "all",
         vocabSearch: "",
@@ -1133,6 +1134,7 @@
           timerSeconds: state.timerSeconds,
           soundEnabled: state.soundEnabled,
           ttsRate: state.ttsRate,
+          ttsMode: state.ttsMode,
           freeUnlock: state.freeUnlock,
           weeklyMinutes: state.weeklyMinutes
         };
@@ -1200,27 +1202,142 @@
       } catch (e) {}
     }
 
+    let activeUtterance = null;
+    let activeAudioEl = null;
+    let ttsWatchdog = null;
+
+    function stopAllSpeech() {
+      clearTimeout(ttsWatchdog);
+      if (activeAudioEl) {
+        try {
+          activeAudioEl.pause();
+          activeAudioEl.currentTime = 0;
+        } catch (e) {}
+        activeAudioEl = null;
+      }
+      if ("speechSynthesis" in window) {
+        try { window.speechSynthesis.cancel(); } catch (e) {}
+      }
+      activeUtterance = null;
+    }
+
+    function playOnlineTtsAudio(text, slow = false, onEnd = null) {
+      const encoded = encodeURIComponent(text);
+      const urls = [
+        `https://dict.youdao.com/dictvoice?type=2&audio=${encoded}`,
+        `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=en&q=${encoded}`
+      ];
+      let idx = 0;
+      const tryNext = () => {
+        if (idx >= urls.length) {
+          showToast("음성 재생이 제한된 환경이에요. 크롬(Chrome)으로 열거나 볼륨을 확인해 주세요.");
+          if (onEnd) onEnd();
+          return;
+        }
+        const url = urls[idx++];
+        try {
+          const audio = new Audio();
+          audio.preload = "auto";
+          audio.crossOrigin = "anonymous";
+          audio.src = url;
+          audio.playbackRate = slow ? 0.72 : Math.min(1.2, Math.max(0.75, state.ttsRate));
+          activeAudioEl = audio;
+          let settled = false;
+          audio.onended = () => {
+            if (settled) return;
+            settled = true;
+            activeAudioEl = null;
+            if (onEnd) onEnd();
+          };
+          audio.onerror = () => {
+            if (settled) return;
+            settled = true;
+            tryNext();
+          };
+          const playPromise = audio.play();
+          if (playPromise && typeof playPromise.catch === "function") {
+            playPromise.catch(() => {
+              if (settled) return;
+              settled = true;
+              tryNext();
+            });
+          }
+        } catch (e) {
+          tryNext();
+        }
+      };
+      tryNext();
+    }
+
     function speakText(text, slow = false, onEnd = null) {
-      if (!("speechSynthesis" in window)) {
-        showToast("이 브라우저에서는 음성 재생이 지원되지 않아요.");
-        if (onEnd) onEnd();
+      stopAllSpeech();
+      const hasNativeTts = ("speechSynthesis" in window) && (typeof window.SpeechSynthesisUtterance !== "undefined");
+
+      // In Android in-app browsers (KakaoTalk, Naver, WebView) speechSynthesis is often missing or silent.
+      if (state.ttsMode === "web" || !hasNativeTts) {
+        playOnlineTtsAudio(text, slow, onEnd);
         return;
       }
+
       try {
         window.speechSynthesis.cancel();
+        if (typeof window.speechSynthesis.resume === "function") {
+          window.speechSynthesis.resume();
+        }
         const utter = new SpeechSynthesisUtterance(text);
         utter.lang = "en-US";
         utter.rate = slow ? 0.68 : state.ttsRate;
-        const voices = window.speechSynthesis.getVoices();
+        const voices = window.speechSynthesis.getVoices ? window.speechSynthesis.getVoices() : [];
         const enVoice = voices.find(v => v.lang && v.lang.startsWith("en-US")) || voices.find(v => v.lang && v.lang.startsWith("en"));
         if (enVoice) utter.voice = enVoice;
-        if (onEnd) {
-          utter.onend = onEnd;
-          utter.onerror = onEnd;
-        }
+
+        let started = false;
+        let finished = false;
+        activeUtterance = utter;
+
+        utter.onstart = () => {
+          started = true;
+          clearTimeout(ttsWatchdog);
+        };
+        utter.onend = () => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(ttsWatchdog);
+          activeUtterance = null;
+          if (onEnd) onEnd();
+        };
+        utter.onerror = () => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(ttsWatchdog);
+          activeUtterance = null;
+          if (state.ttsMode === "auto") {
+            playOnlineTtsAudio(text, slow, onEnd);
+          } else {
+            showToast("기기 음성 재생에 실패했어요. 설정에서 '웹 호환 음성'을 선택해 보세요.");
+            if (onEnd) onEnd();
+          }
+        };
+
         window.speechSynthesis.speak(utter);
+
+        // Android watchdog: if native TTS stalls silently without firing onstart, fall back automatically
+        if (state.ttsMode === "auto") {
+          ttsWatchdog = setTimeout(() => {
+            if (!started && !finished) {
+              finished = true;
+              try { window.speechSynthesis.cancel(); } catch (e) {}
+              activeUtterance = null;
+              playOnlineTtsAudio(text, slow, onEnd);
+            }
+          }, 900);
+        }
       } catch (e) {
-        if (onEnd) onEnd();
+        if (state.ttsMode === "auto") {
+          playOnlineTtsAudio(text, slow, onEnd);
+        } else {
+          if (onEnd) onEnd();
+        }
       }
     }
 
@@ -1848,6 +1965,20 @@
                 <option value="1.05" ${state.ttsRate === 1.05 ? "selected" : ""}>1.05x (현지 속도)</option>
               </select>
             </div>
+            <div class="pt-3 border-t border-[#F1ECE4] flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div class="text-sm font-bold text-[#24303C]">음성 재생 방식 (안드로이드 호환)</div>
+                <div class="text-xs text-[#64748B]">카톡·인앱 브라우저에서 소리가 안 나면 '웹 호환 음성'을 써보세요.</div>
+              </div>
+              <div class="flex items-center gap-2">
+                <select id="select-tts-mode" class="px-3 py-2 rounded-xl bg-[#FAF7F2] border border-[#EDE6DC] text-xs font-bold text-[#24303C]">
+                  <option value="auto" ${state.ttsMode === "auto" ? "selected" : ""}>자동 (추천)</option>
+                  <option value="web" ${state.ttsMode === "web" ? "selected" : ""}>웹 호환 음성</option>
+                  <option value="device" ${state.ttsMode === "device" ? "selected" : ""}>기기 내장 음성</option>
+                </select>
+                <button id="btn-test-tts" type="button" class="px-3 py-2 rounded-xl bg-[#E6F6F4] text-[#1E7A6F] text-xs font-bold hover:bg-[#D1EFEA] transition">테스트</button>
+              </div>
+            </div>
             <div class="pt-3 border-t border-[#F1ECE4] flex items-center justify-between">
               <div>
                 <div class="text-sm font-bold text-[#24303C]">학습 기록 초기화</div>
@@ -1864,6 +1995,17 @@
         saveState();
         speakText("Hello! Ready for your next trip?");
         showToast(`말하기 속도를 ${state.ttsRate}x로 변경했어요.`);
+      });
+
+      container.querySelector("#select-tts-mode").addEventListener("change", (e) => {
+        state.ttsMode = e.target.value;
+        saveState();
+        speakText("Hello! Welcome to AfterWork Lingo.");
+        showToast("음성 재생 방식을 변경했어요.");
+      });
+
+      container.querySelector("#btn-test-tts").addEventListener("click", () => {
+        speakText("Excuse me, where is the subway station?");
       });
 
       container.querySelector("#btn-open-reset-modal").addEventListener("click", () => {
@@ -1904,7 +2046,7 @@
 
     function closeLesson() {
       stopMic();
-      if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+      stopAllSpeech();
       activeLesson = null;
       const overlay = document.getElementById("lesson-overlay");
       overlay.classList.add("hidden");
@@ -2497,7 +2639,7 @@
 
     function advanceLessonStep() {
       stopMic();
-      if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+      stopAllSpeech();
       const sess = activeLesson;
       sess.index += 1;
       sess.answered = false;
